@@ -1,7 +1,7 @@
 "use client";
 
 import { Fragment, useEffect, useRef, useState } from "react";
-import { Archive, ArchiveRestore, FileUp } from "lucide-react";
+import { Archive, ArchiveRestore, FileUp, Undo2 } from "lucide-react";
 import { useFinance } from "@/lib/data/FinanceProvider";
 import type { Account, CardStatementItem, DueSettlementMode, ManualAsset, Visibility } from "@/lib/types";
 import type { CardStatementData } from "@/lib/capture/cardStatement";
@@ -764,6 +764,18 @@ function CardPurchases({ account, rows }: { account: Account; rows: ReturnType<t
     })
     .sort((a, b) => b.date.localeCompare(a.date));
 
+  // Deshacer un pago total (en dinero o con puntos): borra ese movimiento y la compra vuelve a sus cuotas
+  async function undoPayoff(p: { id: string; label: string; points: boolean }) {
+    const que = p.points ? "el pago con puntos" : "el pago total";
+    if (!confirm(`¿Deshacer ${que} de "${p.label}"? Se borra ese movimiento y la compra vuelve a sus cuotas.`)) return;
+    setErr(null);
+    setBusy(true);
+    const { error } = await supabase.rpc("delete_transaction", { p_id: p.id });
+    setBusy(false);
+    if (error) return setErr(errMsg(error));
+    void reload();
+  }
+
   async function togglePoints(on: boolean) {
     setPointsEnabled(on);
     const { error } = await supabase.from("accounts").update({ points_enabled: on }).eq("id", account.id);
@@ -916,12 +928,18 @@ function CardPurchases({ account, rows }: { account: Account; rows: ReturnType<t
           <div className="divide-y divide-border overflow-hidden rounded-2xl border border-border bg-surface">
             {paidOff.map((p) => (
               <div key={p.id} className="flex items-center justify-between gap-2 px-3.5 py-2 text-sm">
-                <span className="min-w-0 truncate">{p.label}</span>
-                <span className="shrink-0 text-xs text-muted">{p.points ? "⭐ con puntos · " : ""}{formatDay(p.date)} · {formatCop(p.amount)}</span>
+                <div className="min-w-0">
+                  <p className="truncate">{p.label}</p>
+                  <p className="text-xs text-muted">{p.points ? "⭐ con puntos · " : ""}{formatDay(p.date)} · {formatCop(p.amount)}</p>
+                </div>
+                <Button type="button" size="sm" variant="outline" className="shrink-0" disabled={busy} onClick={() => void undoPayoff(p)}>
+                  <Undo2 className="mr-1 h-3.5 w-3.5" aria-hidden />Deshacer
+                </Button>
               </div>
             ))}
           </div>
-          <p className="text-xs text-muted">Para deshacerlo, borra ese pago (o el pago con puntos) en Movimientos: la compra vuelve a sus cuotas.</p>
+          <ErrorText>{err}</ErrorText>
+          <p className="text-xs text-muted">Deshacer borra ese pago y la compra vuelve a sus cuotas. Solo lo puede deshacer quien lo registró.</p>
         </div>
       )}
       <div className="space-y-2 border-t border-border pt-3">
