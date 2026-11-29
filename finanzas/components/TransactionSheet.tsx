@@ -467,15 +467,29 @@ export function TransactionSheet({
     if (kind !== "TRANSFER" && !accountId) return setError("Elige la cuenta.");
 
     // Cobro de una deuda de un contacto fuera del hogar: baja la deuda y entra a la cuenta como ajuste (no es ingreso)
-    if (kind === "INCOME" && debtContactId && !editing) {
+    if (kind === "INCOME" && debtContactId && (!editing || isPendingReview)) {
       const owed = owedContacts.find((s) => s.contact.id === debtContactId)?.net ?? 0;
       if (total > owed) return setError(`${contactName(contactKey(debtContactId))} solo te debe ${formatCop(owed)}.`);
       setBusy(true);
-      const { error } = await supabase.rpc("settle_contact", {
+      const { data: ledgerId, error } = await supabase.rpc("settle_contact", {
         p: { contact_id: debtContactId, mode: "RECEIVED", amount: total, occurred_on: date, account_id: accountId, note: description.trim() || null },
       });
+      if (error) { setBusy(false); return setError(errMsg(error)); }
+      if (editing && isPendingReview) {
+        // Era un aviso por revisar: la base ya une el aviso si coincide monto, cuenta y fecha; si no, se quita aquí
+        const { data: entry } = await supabase.from("contact_ledger").select("transaction_id").eq("id", ledgerId as string).maybeSingle();
+        if (entry?.transaction_id) {
+          await supabase.from("ingest_logs").update({ transaction_id: entry.transaction_id, result: "ACCEPTED", reason: "Registrado como cobro de deuda" }).eq("transaction_id", editing.id);
+        }
+        const still = await supabase.from("transactions").select("id").eq("id", editing.id).maybeSingle();
+        const del = still.data ? await supabase.rpc("delete_transaction", { p_id: editing.id }) : { error: null };
+        if (del.error) {
+          setBusy(false);
+          void reload();
+          return setError(`Se registró el cobro, pero no pude quitar el pendiente: ${errMsg(del.error)}. Bórralo a mano.`);
+        }
+      }
       setBusy(false);
-      if (error) return setError(errMsg(error));
       onOpenChange(false);
       void reload();
       return;
@@ -779,7 +793,7 @@ export function TransactionSheet({
             ]} />
           )}
 
-          {kind === "INCOME" && !partnerEdit && !editing && owedContacts.length > 0 && (
+          {kind === "INCOME" && !partnerEdit && (!editing || isPendingReview) && owedContacts.length > 0 && (
             <Field label="¿Es el pago de una deuda?">
               <ChipGroup value={debtContactId} onChange={setDebtContactId}
                 options={[
