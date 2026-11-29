@@ -26,7 +26,7 @@ import { statusesFor } from "@/lib/finance/derive";
 import { fixedAmountsExcess } from "@/lib/finance/budget";
 import { unassigned, validateSplits, type SplitDraft } from "@/lib/finance/crossLedger";
 import { accountLabel, categoryLabel } from "@/lib/finance/labels";
-import { contactIdOf, contactKey } from "@/lib/finance/contacts";
+import { contactIdOf, contactKey, contactSummaries } from "@/lib/finance/contacts";
 import { categoryPath, hasSplits } from "@/lib/finance/spaces";
 import { errMsg } from "@/lib/utils";
 import { installmentPlan, MAX_INSTALLMENTS, rateOf } from "@/lib/finance/installments";
@@ -156,6 +156,8 @@ export function TransactionSheet({
   const [purchaseRate, setPurchaseRate] = useState("");
   const [tagIds, setTagIds] = useState<string[]>([]);
   const [incomeCategoryId, setIncomeCategoryId] = useState("");
+  /** Ingreso que es cobro de una deuda de un contacto fuera del hogar (se registra como en el Cruce). */
+  const [debtContactId, setDebtContactId] = useState("");
   const [scheduled, setScheduled] = useState<{ id: string; for: string } | null>(null);
   const [newCategory, setNewCategory] = useState<"EXPENSE" | "INCOME" | null>(null);
   const [fixedPrompt, setFixedPrompt] = useState<FixedPrompt | null>(null);
@@ -237,6 +239,7 @@ export function TransactionSheet({
     setInstallments("1");
     setPurchaseRate("");
     setIncomeCategoryId("");
+    setDebtContactId("");
     setScheduled(preset?.scheduledPaymentId && preset.scheduledFor ? { id: preset.scheduledPaymentId, for: preset.scheduledFor } : null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, editing, preset]);
@@ -309,6 +312,11 @@ export function TransactionSheet({
       .map((c) => ({ value: contactKey(c.id), label: c.name, color: "var(--color-muted, #9a9a9a)" })) : []),
   ];
   const contactName = (key: string) => contacts.find((c) => c.id === contactIdOf(key))?.name ?? "tu contacto";
+  // Contactos fuera del hogar (no vinculados) que me deben algo: opciones para marcar un ingreso como cobro de deuda
+  const owedContacts = useMemo(
+    () => contactSummaries(contacts, state.contactLedger, me.user_id).filter((s) => !s.contact.linked_user_id && s.net > 0),
+    [contacts, state.contactLedger, me.user_id],
+  );
 
   // Categorías que puede elegir cada responsable en el desglose: las privadas solo su dueño y solo en lo personal.
   const categoriesFor = (_userId: string) => usable;
@@ -457,6 +465,21 @@ export function TransactionSheet({
       return;
     }
     if (kind !== "TRANSFER" && !accountId) return setError("Elige la cuenta.");
+
+    // Cobro de una deuda de un contacto fuera del hogar: baja la deuda y entra a la cuenta como ajuste (no es ingreso)
+    if (kind === "INCOME" && debtContactId && !editing) {
+      const owed = owedContacts.find((s) => s.contact.id === debtContactId)?.net ?? 0;
+      if (total > owed) return setError(`${contactName(contactKey(debtContactId))} solo te debe ${formatCop(owed)}.`);
+      setBusy(true);
+      const { error } = await supabase.rpc("settle_contact", {
+        p: { contact_id: debtContactId, mode: "RECEIVED", amount: total, occurred_on: date, account_id: accountId, note: description.trim() || null },
+      });
+      setBusy(false);
+      if (error) return setError(errMsg(error));
+      onOpenChange(false);
+      void reload();
+      return;
+    }
 
     let payloadSplits: (SplitDraft & { origin?: string })[] = [];
     if (withSplits) {
@@ -756,7 +779,18 @@ export function TransactionSheet({
             ]} />
           )}
 
-          {kind === "INCOME" && !partnerEdit && (
+          {kind === "INCOME" && !partnerEdit && !editing && owedContacts.length > 0 && (
+            <Field label="¿Es el pago de una deuda?">
+              <ChipGroup value={debtContactId} onChange={setDebtContactId}
+                options={[
+                  { value: "", label: "No, es otro ingreso" },
+                  ...owedContacts.map((s) => ({ value: s.contact.id, label: `${s.contact.name} (debe ${formatCop(s.net)})` })),
+                ]} />
+              {debtContactId && <p className="mt-2 text-xs text-muted">Sube el saldo de la cuenta y baja la deuda en Cuentas › Cruce. No cuenta como ingreso.</p>}
+            </Field>
+          )}
+
+          {kind === "INCOME" && !partnerEdit && !debtContactId && (
             <Field label="Categoría del ingreso (opcional)">
               <div className="flex flex-wrap gap-2">
                 {incomeCategories.map((c) => (
